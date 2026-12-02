@@ -1,0 +1,15 @@
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Pester / test output
+testResults.xml
+coverage.xml
+
+# Relatórios gerados pelo patch_checker.ps1
+patch_compliance_*.html
+patch_compliance_*.csv
+reports/

@@ -1,33 +1,58 @@
-# Patch Compliance Checker
+# patch-compliance-checker
 
-Script PowerShell que audita conformidade de patches em servidores Windows. Verifica KBs instalados versus uma baseline de patches críticos, checa o status do Windows Update Service, calcula score de compliance por servidor e exporta relatórios em HTML dark-theme e CSV.
+Auditoria de conformidade de patches em servidores Windows contra uma baseline de KBs críticos, com relatório HTML e CSV.
 
----
+![CI](https://github.com/Luca-css/patch-compliance-checker/actions/workflows/ci.yml/badge.svg)
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE?logo=powershell&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-00d4ff)
+
+## Visão geral
+
+`patch_checker.ps1` audita um ou mais servidores (local ou remotos), lista os hotfixes instalados, compara-os com uma baseline de 15 KBs críticos, verifica o serviço Windows Update e calcula um score de compliance por servidor. O resultado é exibido no console e exportado em HTML (tema escuro, com detalhamento por servidor) e CSV.
 
 ## Funcionalidades
 
-| Funcionalidade | Cmdlet/Método | Detalhe |
-|---|---|---|
-| **OS Info** | `Get-CimInstance CIM_OperatingSystem` | Caption, versão, último boot, uptime |
-| **Hotfix List** | `Get-HotFix` | Todos KBs instalados com data e quem instalou |
-| **KB Baseline Check** | Comparação em-memória | 15 KBs críticos (EternalBlue, PrintNightmare, BlackLotus, etc.) |
-| **WU Service Status** | `Get-Service wuauserv` | Running/Stopped + StartType |
-| **Days Since Update** | Cálculo por data do último KB | Alerta visual por cor (verde <30d, amarelo <60d, vermelho >60d) |
-| **Compliance Score** | `(installed/total) * 100` | Compliant ≥95%, Warning ≥75%, Non-Compliant <75% |
-| **Multi-Server** | `-ComputerNames` array | Audita lista de servidores em loop sequencial |
-| **HTML Report** | `Out-File -Encoding utf8` | Dark theme com drill-down por servidor |
-| **CSV Export** | `Export-Csv` | Uma linha por KB por servidor para pivot em Excel |
+| Funcionalidade | Fonte | Detalhe |
+|----------------|-------|---------|
+| Conectividade | `Test-Connection` | Hosts remotos sem resposta são marcados como `Unreachable` |
+| Sistema operacional | `Get-CimInstance CIM_OperatingSystem` | Caption, versão, último boot e dias desde o boot |
+| Hotfixes | `Get-HotFix` | KBs instalados e dias desde a instalação mais recente |
+| Windows Update | `Get-CimInstance Win32_Service` (`wuauserv`) | Estado (Running/Stopped) e tipo de inicialização |
+| Baseline de KBs | Comparação em memória | 15 KBs críticos (MS17-010/EternalBlue, PrintNightmare, BlackLotus, MS14-068, CUs 2024…) |
+| Score | `instalados / total × 100` | Compliant ≥ 95, Warning ≥ 75, Non-Compliant < 75 |
+| Vários servidores | `-ComputerNames` | Auditoria sequencial de uma lista de hosts |
+| Relatórios | HTML + CSV | HTML com cards de resumo e tabela de KBs por servidor; CSV com uma linha por KB por servidor |
 
----
+## Como funciona
+
+| Camada | Funções |
+|--------|---------|
+| Baseline | `Get-CriticalKBBaseline` |
+| Coleta | `Invoke-ServerAudit` (orquestra `Test-Connection`, CIM e `Get-HotFix`), `Get-WindowsUpdateServiceState` |
+| Lógica pura | `Compare-KBBaseline`, `Get-ComplianceScore`, `Get-ComplianceLevel`, `Get-ElapsedDay`, `Get-UpdateAgeColor` |
+| Relatórios | `ConvertTo-PatchCsvRow`, `ConvertTo-PatchHtmlReport` |
+
+1. Para cada servidor, `Invoke-ServerAudit` coleta SO, hotfixes e estado do serviço. Falhas parciais são registradas em `Errors` sem interromper a auditoria.
+2. `Compare-KBBaseline` marca cada KB da baseline como `Installed` ou `MISSING` (comparação sem diferenciar maiúsculas/minúsculas).
+3. `Get-ComplianceScore` calcula o percentual de KBs instalados (uma casa decimal) e `Get-ComplianceLevel` define o status:
+
+   | Score | Status |
+   |-------|--------|
+   | ≥ 95 | Compliant |
+   | ≥ 75 | Warning |
+   | < 75 | Non-Compliant |
+
+4. No HTML, a coluna *Last Update* fica verde abaixo de `-DaysOldThreshold` dias, amarela até o dobro e vermelha acima.
+
+O fluxo principal fica em `Invoke-Main` e só roda quando o script é executado diretamente; com dot-source apenas as funções são carregadas.
+
+> A baseline é uma lista de referência fixa (KBs de 2014 a 2024) e deve ser revisada periodicamente. Para alterá-la, edite `Get-CriticalKBBaseline`. Como os KBs de atualização cumulativa são específicos de cada versão do Windows Server, um servidor dificilmente terá 100% — use o relatório como apoio, não como verdade absoluta.
 
 ## Requisitos
 
-- PowerShell 5.1+
-- Windows Server 2016/2019/2022 ou Windows 10/11
-- Para servidores remotos: WinRM habilitado e credenciais com acesso
-- Execução como Administrador
-
----
+- Windows PowerShell 5.1 ou PowerShell 7+ em Windows
+- Execução como **Administrador**
+- Para servidores remotos: WinRM habilitado (CIM) e permissão administrativa no destino; ICMP liberado para o teste de conectividade
 
 ## Uso
 
@@ -35,80 +60,88 @@ Script PowerShell que audita conformidade de patches em servidores Windows. Veri
 # Servidor local
 .\patch_checker.ps1
 
-# Servidor remoto específico
-.\patch_checker.ps1 -ComputerNames "SRV-DC01"
+# Lista de servidores, relatórios em outra pasta
+.\patch_checker.ps1 -ComputerNames "SRV-APP01", "SRV-FS01" -OutputDir "C:\Reports"
 
-# Lista de servidores
-.\patch_checker.ps1 -ComputerNames "SRV-DC01","SRV-FS01","SRV-APP01"
-
-# Definir diretório de saída
-.\patch_checker.ps1 -ComputerNames "SRV-DC01" -OutputDir "C:\Reports"
-
-# Alterar threshold de "desatualizado" (padrão 30 dias)
+# Considerar "desatualizado" a partir de 60 dias (afeta as cores do HTML)
 .\patch_checker.ps1 -DaysOldThreshold 60
 ```
 
----
+| Parâmetro | Tipo | Padrão | Descrição |
+|-----------|------|--------|-----------|
+| `-ComputerNames` | string[] | computador local | Servidores a auditar |
+| `-OutputDir` | string | pasta do script | Destino do HTML e do CSV |
+| `-DaysOldThreshold` | int | `30` | Limite (dias desde o último hotfix) usado nas cores do HTML |
 
-## Saída Esperada
+## Exemplo de saída
 
-```
+```text
 ============================================================
-  PATCH COMPLIANCE CHECKER v1.0 — TrustIT
-  Auditing 3 server(s)
+  PATCH COMPLIANCE CHECKER v1.1 — TrustIT
+  Auditing 2 server(s)
 ============================================================
-[*] Auditing: SRV-DC01
-    Status : Compliant (96.7%)
-    OS     : Windows Server 2022 Datacenter
-    Missing: 0 critical KBs
+[*] Auditing: SRV-APP01
+    Status : Warning (80%)
+    OS     : Microsoft Windows Server 2022 Standard
+    Missing: 3 critical KBs
     WU Svc : Running
-
 [*] Auditing: SRV-FS01
-    Status : Non-Compliant (60.0%)
-    OS     : Windows Server 2019 Standard
-    Missing: 6 critical KBs
-    WU Svc : Stopped
+    Status : Unreachable (0%)
+    OS     : Unknown
+    Missing: 0 critical KBs
+    WU Svc : Unknown
+    Errors : Host unreachable
+[+] HTML report: C:\Reports\patch_compliance_20260424_103000.html
+[+] CSV report: C:\Reports\patch_compliance_20260424_103000.csv
 
 [SUMMARY]
-  Total Servers  : 3
-  Compliant      : 1
+  Total Servers  : 2
+  Compliant      : 0
   Warning        : 1
-  Non-Compliant  : 1
+  Non-Compliant  : 0
 
-[+] HTML report: patch_compliance_20260424_103000.html
-[+] CSV report:  patch_compliance_20260424_103000.csv
 [+] Audit complete.
 ```
 
----
+CSV (uma linha por KB por servidor):
 
-## Baseline de KBs Críticos Incluídos
-
-| KB | CVE / Vulnerabilidade |
-|---|---|
-| KB4013389 | MS17-010 — EternalBlue (SMB RCE) |
-| KB5004442 | CVE-2021-34527 — PrintNightmare |
-| KB5025885 | BlackLotus UEFI Bootkit Mitigation |
-| KB5005568 | CVE-2021-36942 — LSARPC Hardening |
-| KB3011780 | MS14-068 — Kerberos Privilege Escalation |
-| KB5034765 | Windows Server 2022 Cumulative Feb 2024 |
-| KB5034763 | Windows Server 2019 Cumulative Feb 2024 |
-| + 8 outros KBs críticos | ... |
-
-> Para atualizar a baseline, edite o array `$CriticalKBs` no topo do script.
-
----
-
-## Relatório CSV
-
-O CSV gerado é compatível com importação no Excel/Power BI para análise de tendências:
-
-```
-ComputerName,OS,KBNumber,Description,KBSeverity,Status,ComplianceScore,WUService,DaysSinceUpdate,AuditDate
-SRV-DC01,Windows Server 2022,KB4013389,MS17-010 EternalBlue,Critical,Installed,96.7,Running,12,2026-04-24
-SRV-FS01,Windows Server 2019,KB4013389,MS17-010 EternalBlue,Critical,MISSING,60.0,Stopped,94,2026-04-24
+```text
+"ComputerName","OS","KBNumber","Description","KBSeverity","Status","ComplianceScore","WUService","DaysSinceUpdate","AuditDate"
+"SRV-APP01","Microsoft Windows Server 2022 Standard","KB4013389","MS17-010 EternalBlue Patch","Critical","Installed","80","Running","12","2026-04-24 10:30:00"
 ```
 
----
+## Testes
 
-*TrustIT — Lucas Santos | Analista TI N3 | Cibersegurança Windows/AD*
+Testes com [Pester 5+](https://pester.dev): baseline, comparação de KBs, score, níveis, helpers, geração de CSV/HTML e `Invoke-ServerAudit` com `Test-Connection`, `Get-CimInstance` e `Get-HotFix` simulados via `Mock`.
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser
+Invoke-Pester -Path ./tests -Output Detailed
+
+# Lint
+Install-Module PSScriptAnalyzer -Scope CurrentUser
+Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+```
+
+O workflow [`ci.yml`](.github/workflows/ci.yml) executa lint e testes a cada push e pull request.
+
+## Estrutura
+
+```text
+patch-compliance-checker/
+├── patch_checker.ps1               # auditor de patches
+├── tests/
+│   └── PatchChecker.Tests.ps1      # testes Pester
+├── PSScriptAnalyzerSettings.psd1   # regras de lint
+├── .github/workflows/ci.yml        # pipeline de CI
+├── LICENSE
+└── README.md
+```
+
+## Aviso legal
+
+Execute apenas em servidores que você administra ou que está formalmente autorizado a auditar. O relatório revela patches ausentes e deve ser tratado como informação sensível.
+
+## Licença
+
+Distribuído sob a licença MIT. Veja [LICENSE](LICENSE).
